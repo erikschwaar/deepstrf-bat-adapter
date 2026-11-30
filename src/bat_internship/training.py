@@ -3,7 +3,52 @@ import numpy as np
 import torch
 from pathlib import Path
 import time
+import json
 from deepSTRF.models.audio import Linear
+
+
+class InitialUpdateMonitor:
+    """Record step 0 and the first updates without changing training state.
+
+    evaluate() returns JSON-compatible metrics on fixed train/validation data.
+    Pass every evaluation loader so its generator state can be restored too.
+    """
+    def __init__(self, model, optimizer, evaluate, path, *, loaders=(), steps=5):
+        self.model, self.evaluate, self.path = model, evaluate, Path(path)
+        self.loaders, self.steps = loaders, steps
+        self.rows = []
+        self.record(0)
+        self.handle = optimizer.register_step_post_hook(self.after_step)
+
+    def record(self, step):
+        modes = [(module, module.training) for module in self.model.modules()]
+        generators = [(loader.generator, loader.generator.get_state())
+                      for loader in self.loaders if getattr(loader, "generator", None) is not None]
+        buffers = [(buffer, buffer.clone()) for buffer in self.model.buffers()]
+        try:
+            with torch.random.fork_rng(), torch.no_grad():
+                self.model.eval()
+                row = dict(optimizer_step=step, **self.evaluate())
+                encoded = json.dumps(self.rows + [row], indent=2, allow_nan=False)
+        finally:
+            for module, mode in modes:
+                module.training = mode
+            for generator, state in generators:
+                generator.set_state(state)
+            with torch.no_grad():
+                for buffer, original in buffers:
+                    buffer.copy_(original)
+        self.rows.append(row)
+        self.path.write_text(encoded + "\n", encoding="utf-8")
+        print("Initial updates", row, flush=True)
+
+    def after_step(self, optimizer, args, kwargs):
+        self.record(len(self.rows))
+        if len(self.rows) > self.steps:
+            self.close()
+
+    def close(self):
+        self.handle.remove()
 
 
 class CheckpointPath(type(Path())):
@@ -44,6 +89,21 @@ def split_stimuli(identities, seed=42, categories=None):
             validation.append(i)
     return dict(train=[i for i in remaining if i not in validation],
                 validation=validation, test=order[:3])
+
+
+def leave_one_sound_out_splits(identities, reserved_test):
+    """Hold out each development sound, keeping reserved tests out of fitting."""
+    if len(identities) != len(set(identities)):
+        raise ValueError("Sound identities must be unique")
+    reserved = list(reserved_test)
+    if (len(reserved) != len(set(reserved))
+            or any(type(i) is not int or not 0 <= i < len(identities) for i in reserved)):
+        raise ValueError("Invalid reserved test indices")
+    available = [i for i in range(len(identities)) if i not in reserved]
+    if len(available) < 3:
+        raise ValueError("Need at least three development sounds")
+    return [dict(train=[i for i in available if i != held], held_out=[held],
+                 test=reserved.copy()) for held in available]
 
 
 class FixedBatchNorm1d(torch.nn.BatchNorm1d):
@@ -101,18 +161,32 @@ def initialize_linear_from_baseline(model, location, scale):
         norm.bias.copy_(torch.as_tensor(location, dtype=norm.bias.dtype) + offset)
 
 
-def build_model(name, dataset, *, normalization="running"):
+def build_model(name, dataset, *, normalization="running", temporal_window_size=16):
+    """Build Linear; context size is in response bins, kernels use spec frames.
+
+    Evaluate the fine-grid STRF at response-bin right edges, before BatchNorm.
+    This preserves the measured targets and does not average away 1-ms features.
+    """
+    if isinstance(temporal_window_size, bool) or not isinstance(temporal_window_size, int) or temporal_window_size < 1:
+        raise ValueError("temporal_window_size must be a positive integer")
     common = dict(n_frequency_bands=dataset.F, out_neurons=dataset.N_neurons,
                   output_activation=torch.nn.Identity())
     if name != "linear":
         raise ValueError(f"Only the linear model is supported, got: {name}")
-    model = Linear(**common, temporal_window_size=16)
+    ratio = getattr(dataset, "spectrogram_frames_per_response", 1)
+    context_frames = temporal_window_size * ratio
+    model = Linear(**common, temporal_window_size=context_frames)
+    # With stride r and left padding T-r, output j ends at spec frame
+    # (j+1)*r-1, exactly the right boundary of calcium response bin j.
+    model.readout.strf.pad = torch.nn.ZeroPad2d((context_frames - ratio, 0, 0, 0))
+    model.readout.strf.kernel.stride = (1, ratio)
     if normalization == "fixed-training":
         model.readout.bn = FixedBatchNorm1d(dataset.N_neurons)
         model.readout.bn.eval()
     elif normalization != "running":
         raise ValueError(f"Unknown normalization mode: {normalization}")
-    model.wav2spec = dataset.make_wav2spec()
+    model.wav2spec = (dataset.make_wav2spec() if getattr(dataset, "return_waveform", True)
+                      else torch.nn.Identity())
     model.validate()
     return model
 

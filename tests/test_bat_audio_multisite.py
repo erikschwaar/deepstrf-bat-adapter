@@ -25,7 +25,9 @@ class Source:
     def vocal_metadata(self, site):
         return dict(site_index=site, site_number=site + 1, bat_id=1,
                     shape_time_repeat_stimulus_roi=list(self.arrays[site].shape),
-                    onset_frame_index=1, categories=["Social"] * self.arrays[site].shape[2])
+                    onset_frame_index=1, categories=["Social"] * self.arrays[site].shape[2],
+                    time_stored=((np.arange(self.arrays[site].shape[0]) - 1) * 31.25).tolist(),
+                    time_step_stored=31.25)
     def dataset(self, site, field):
         return self.arrays[site]
 
@@ -86,17 +88,17 @@ class MultiSiteTests(unittest.TestCase):
         ds = self.build(site_indices=[0, 13])
         self.assertIsInstance(ds.stims, list)
         self.assertTrue(ds.return_waveform)
-        self.assertEqual(ds.hop, 6400)
-        self.assertEqual(tuple(ds.stims[0].shape), (1, 19200))
+        self.assertEqual(ds.hop, 6250)
+        self.assertEqual(tuple(ds.stims[0].shape), (1, 18750))
         self.assertEqual(ds.stims[0].dtype, torch.float32)
-        # Neural times [-32, 0, 32]: WAV starts in bin 2, not bin 1.
-        self.assertEqual(torch.count_nonzero(ds.stims[0][:, :12800]), 0)
-        np.testing.assert_array_equal(ds.stims[0][0,12800:13200],
+        # Neural times [-31.25, 0, 31.25]: WAV starts in bin 2, not bin 1.
+        self.assertEqual(torch.count_nonzero(ds.stims[0][:, :12500]), 0)
+        np.testing.assert_array_equal(ds.stims[0][0,12500:12900],
                                       ds.waveforms[0].astype(np.float32))
         ds.validate()
         frontend = ds.make_wav2spec()
         batch = neural_collate([ds[0]])
-        self.assertEqual(tuple(frontend(batch['stims']).shape), (1,1,32,3))
+        self.assertEqual(tuple(frontend(batch['stims']).shape), (1,1,32,75))
         self.assertEqual(batch['responses'].dtype, torch.float32)
         self.assertEqual(ds.responses[0][0].dtype, torch.float64)
         ds.select_stim(1)
@@ -119,9 +121,9 @@ class MultiSiteTests(unittest.TestCase):
             self.assertEqual(ds.N_neurons,3)
             batch=neural_collate([ds[0],ds[1]])
             self.assertFalse(batch['valid_mask'][0,2].any())
-            self.assertEqual(tuple(ds.make_wav2spec()(batch['stims']).shape),(2,1,32,3))
+            self.assertEqual(tuple(ds.make_wav2spec()(batch['stims']).shape),(2,1,32,75))
         spec = self.build(site_index=0, return_waveform=False)
-        self.assertEqual(tuple(spec.stims[0].shape),(1,32,3))
+        self.assertEqual(tuple(spec.stims[0].shape),(1,32,75))
         torch.testing.assert_close(spec.stims[0],a.make_wav2spec()(a.stims[0][None])[0])
         with self.assertRaises(ValueError):
             _ = a + spec
@@ -131,6 +133,64 @@ class MultiSiteTests(unittest.TestCase):
                        dict(site_index=True), dict(site_index=0, site_indices=[13])]:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.build(**kwargs)
+
+    def test_fine_spectrogram_model_alignment_and_checkpoint(self):
+        from bat_internship.training import build_model, calibrate_linear_normalization
+        torch.set_num_threads(2)
+        ds = self.build(site_indices=[0, 13])
+        batch = neural_collate([ds[0], ds[1]])
+        model = build_model('linear', ds, normalization='fixed-training', temporal_window_size=2)
+        self.assertEqual(model.T, 50)
+        self.assertEqual(model.readout.strf.kernel.stride, (1, 25))
+        features = model.wav2spec(batch['stims'])
+        # Compare efficient strided readout with dense causal convolution,
+        # sampled exactly at the calcium-bin right edges.
+        dense = torch.nn.functional.conv2d(
+            torch.nn.functional.pad(features, (49, 0)),
+            model.readout.strf.kernel.weight, model.readout.strf.kernel.bias)
+        torch.testing.assert_close(model.readout.strf(features), dense[..., 24::25])
+        stats = calibrate_linear_normalization(model, [batch])
+        self.assertEqual(stats['count'], [3, 3, 6])
+        prediction = model(batch['stims'])
+        self.assertEqual(tuple(prediction.shape), (2, 3, 1, 3))
+        target = batch['responses'].nanmean(dim=2, keepdim=True)
+        valid = torch.isfinite(target)
+        (prediction[valid] - target[valid]).square().mean().backward()
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters()))
+        self.assertGreater(model.readout.strf.kernel.weight.grad.abs().sum(), 0)
+        altered = batch['stims'].clone()
+        altered[..., 12500:] = torch.randn_like(altered[..., 12500:])
+        torch.testing.assert_close(model(altered)[..., :2], prediction[..., :2])
+        restored = build_model('linear', ds, normalization='fixed-training', temporal_window_size=2)
+        restored.load_state_dict(model.state_dict())
+        torch.testing.assert_close(restored(batch['stims']), prediction)
+        spec = self.build(site_indices=[0, 13], return_waveform=False)
+        spec_model = build_model('linear', spec, normalization='fixed-training', temporal_window_size=2)
+        spec_model.readout.load_state_dict(model.readout.state_dict())
+        spec_batch = neural_collate([spec[0], spec[1]])
+        torch.testing.assert_close(spec_model(spec_batch['stims']), prediction)
+
+    def test_spectrogram_timing_validation_and_legacy_settings(self):
+        for timing in [dict(spectrogram_hop_ms=0), dict(spectrogram_window_ms=0),
+                       dict(spectrogram_hop_ms=3, spectrogram_window_ms=3),
+                       dict(spectrogram_window_ms=float('nan'))]:
+            with self.subTest(timing=timing), self.assertRaises(ValueError):
+                self.build(site_index=0, **timing)
+        legacy = self.build(site_index=0, spectrogram_hop_ms=31.25, spectrogram_window_ms=31.25)
+        self.assertEqual(legacy.make_wav2spec()(legacy.stims[0][None]).shape[-1], 3)
+        fine = self.build(site_index=0)
+        with self.assertRaises(ValueError):
+            _ = fine + legacy
+        merged = fine + fine
+        self.assertEqual(merged.spectrogram_frames_per_response, 25)
+    def test_frame_duration_comes_from_stored_time_axis(self):
+        ds = self.build(site_index=0)
+        self.assertEqual(ds.dt, 31.25)
+        np.testing.assert_array_equal(ds.time_ms, [-31.25, 0.0, 31.25])
+        self.assertEqual(ds.stim_meta[0]['dt_ms_assumed'], 31.25)
+        self.assertEqual(self.build(site_index=0, dt_ms=31.25).dt, 31.25)
+        with self.assertRaisesRegex(ValueError, 'contradicts the stored frame step'):
+            self.build(site_index=0, dt_ms=32.0)
     def test_missing_duplicate_or_unconfirmed_mapping(self):
         original = [r.copy() for r in self.rows]
         for rows in [original[:-1], original + [original[0]],
@@ -166,6 +226,7 @@ class MultiSiteTests(unittest.TestCase):
                 m = super().vocal_metadata(site)
                 if site == 13:
                     m['onset_frame_index'] = 0
+                    m['time_stored'] = (np.arange(3) * 31.25).tolist()
                 return m
         class BadValues(Source):
             def __init__(self, path):

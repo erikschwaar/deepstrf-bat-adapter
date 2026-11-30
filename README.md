@@ -13,14 +13,22 @@ midbrain encode vocalization categories*. [Original study](https://www.nature.co
 
 ## Start with the notebook
 
-[From bat recordings to a deepSTRF dataset](notebooks/dataset_integration.ipynb)
-walks through the implementation with explanations, code and saved figures.
-It covers the recording inventory, sound matching, site merging, preservation of
-original values, missing-data masks, native mel features and the linear interface.
+[From bat recordings to a validated deepSTRF dataset](notebooks/dataset_integration.ipynb)
+is a compact walkthrough of the internship with the figures used in the report:
 
-The saved demonstration uses five sites from five bats, with 809 ROIs and
-17 distinct sounds. Training is opt-in. Set `SITE_MODE = "all"` to run the data
-walkthrough on all sites, or use `"manual"` with your own site indices.
+1. dataset overview (neurons per site and mean response per sound category),
+2. example sounds of each category and the responses of one neuron,
+3. neural activity of all ROIs of one site in time and space,
+4. audio verification and merging of five sites (one per animal),
+5. exact comparison of all loaded values with the original file,
+6. the model input (1.25-ms mel spectrogram) and a model interface check,
+7. a finished linear STRF training run (learning curve, predictions, STRFs),
+8. results on the test sounds and on four different sound splits.
+
+The notebook is saved with all outputs and is meant to be read, not re-run. The
+data figures and checks were computed from the original recordings and WAV files,
+which are not part of this repository. The training results in the last two
+sections are saved results of finished runs; the notebook does not train.
 
 ## Installation
 
@@ -108,8 +116,35 @@ shared sounds.
 
 The dataset stores time-aligned mono waveforms. `dataset.make_wav2spec()` creates
 deepSTRF's native `CausalMelSpectrogram`, which is attached to the model's
-`wav2spec` slot. The starting settings are 32 mel bands, a 32 ms window and hop,
-power spectra and threshold-clipped log compression.
+`wav2spec` slot. The starting settings are 32 mel bands, a 1.25 ms window and hop,
+power spectra and threshold-clipped log compression. Configure these separately
+with `spectrogram_window_ms` and `spectrogram_hop_ms`.
+
+The calcium frame duration is read from the stored `FrametoSecond` axis: steps
+of exactly 31.25 ms at all 29 sites (51 frames from -343.75 to 1218.75 ms, sound
+onset at frame 11). The stored `FrameRate` field also contains 31.25; read as Hz
+it would imply 32 ms and contradict the time axis, so it is not used. Lawlor et
+al. (2025) state 31.25 Hz but also ten frames = 312.5 ms; the data support
+31.25 ms per frame. `dt_ms=None` (default) uses the stored axis; an explicit
+`dt_ms` that disagrees with it raises an error.
+
+The spectrogram hop must divide the frame duration into a whole number of
+columns and correspond to whole audio samples. At 200 kHz, 1.25 ms is 250
+samples and gives 25 spectrogram columns per 31.25-ms calcium frame.
+
+`build_model()` evaluates the STRF on the fine spectrogram grid at the right
+edge of each calcium bin (stride 25), before normalization. Its context argument
+remains in calcium bins: 16 bins retain 500 ms of history, represented by
+400 learned temporal weights per mel band. Precomputed spectrogram mode uses
+the same grid and bypasses waveform conversion in `build_model()`.
+Runs and checkpoints created before this change used 32 ms per frame with a
+1-ms (or 32-ms) frontend; they cannot be loaded with the new grid and must be
+retrained. With a 1.25-ms window, FFT frequency spacing is 800 Hz; four of the
+32 HTK mel bands at low frequencies contain no FFT bins. By default, `center_spectrogram=True`
+subtracts the native frontend output for silence: for threshold-clipped log,
+`log(max(power, 1e-4)) - log(1e-4)`. Silent and empty bands are therefore zero,
+matching the STRF zero padding. This uses no fitted dataset statistics.
+Set `center_spectrogram=False` to reproduce older uncentered checkpoints.
 
 ```python
 from bat_internship.training import build_model
@@ -167,8 +202,9 @@ ROIs in the selected sites. A short smoke run performs three epochs.
 ```
 
 All repeats and sites for a given sound stay in the same split. Three sounds are
-used for validation, three remain reserved for a future test, and the rest are
-used for training. Test sounds are not evaluated by this workflow.
+used for validation, three are kept as test sounds, and the rest are used for
+training. The training script itself only evaluates the validation sounds; the
+results on the test sounds and on four different splits are shown in the notebook.
 
 The model starts at the constant per-ROI mean of observed training responses,
 with zero sound-dependent filter weights. Normalization moments are calibrated
@@ -179,10 +215,9 @@ Results include aggregate and per-site scores, prediction plots, checkpoints,
 sound assignments and ROI metadata. Each run gets its own directory under
 `outputs/linear_dataset_validation/`.
 
-The [training guide](docs/training_pilot.md) documents the configuration and
-saved files. Two-site joint smoke runs have completed successfully, including a
-split with missing validation responses. The full 29-site training run remains
-unverified locally because the memory check stopped it before loading.
+The [training guide](docs/training_pilot.md) documents the configuration, the
+saved files and the current results. The full 29-site training run has not been
+done, because the memory check stopped it before loading.
 
 ## Memory and scientific assumptions
 
@@ -191,10 +226,12 @@ unverified locally because the memory check stopped it before loading.
   a previous full-dataset training attempt required about 2.7 GiB of free headroom.
   Restart a notebook kernel holding a loaded dataset before running a separate
   training process if memory is limited.
-- A 32 ms frame interval and zero audio-onset offset are explicit working
-  assumptions. The supplied time metadata still need reconciliation.
-- Fluorescence is used in its supplied scale. The exported F/F₀ versus ΔF/F₀
-  convention remains to be confirmed.
+- The frame duration of 31.25 ms comes from the stored time axis. Earlier runs
+  assumed 32 ms. The audio onset at 0 ms (WAV start = sound onset) remains an
+  explicit working assumption.
+- Fluorescence is used in its supplied scale. Lawlor et al. call the measure
+  Δf/f, but the raw fluorescence was divided by the pre-onset baseline, so the
+  stored values are F/F₀ (around 1 before the sound, not 0).
 - Prediction scores complement exact data checks and interface checks. A small
   held-out sound set limits conclusions about performance on other recordings.
 
@@ -208,5 +245,3 @@ unverified locally because the memory check stopped it before loading.
 - [Training statistics and metrics](src/bat_internship/training.py)
 - [Multi-site tests](tests/test_bat_audio_multisite.py)
 - [Missing-value and training tests](tests/test_training.py)
-
-Frontend configuration update: new runs use `compression="log"` (floor `1e-4`). Existing runs produced with `log1p` retain their original configuration and results; retrain to evaluate the new frontend.

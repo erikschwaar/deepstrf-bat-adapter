@@ -51,8 +51,8 @@ def main():
                   response_per_roi_shape=list(ds.responses[0][0].shape),
                   batch_stimulus_shape=list(batch["stims"].shape),
                   batch_response_shape=list(batch["responses"].shape),
-                  all_batch_values_valid=True, dt_ms_assumed=32,
-                  audio_offset_ms_assumed=0, timing_confirmed=False,
+                  all_batch_values_valid=True, dt_ms_from_stored_time_axis=ds.dt,
+                  audio_offset_ms_assumed=0, frame_duration_confirmed=True, audio_onset_confirmed=False,
                   no_training_performed=True)
     (output / "site_24_validation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     (output / "site_24_metadata.json").write_text(json.dumps(ds.stim_meta, indent=2), encoding="utf-8")

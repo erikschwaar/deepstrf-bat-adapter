@@ -15,7 +15,7 @@ from bat_internship.paths import MAT_PATH, PROJECT_ROOT, OUTPUT_ROOT
 
 
 def main():
-    ds = BatAudioDataset(MAT_PATH, site_indices=[0, 13], dt_ms=32,
+    ds = BatAudioDataset(MAT_PATH, site_indices=[0, 13],
                         audio_root=PROJECT_ROOT / "Autorendaten/OneDrive_1_10-5-2026",
                         mapping_path=PROJECT_ROOT / "data/metadata/regular_audio_manifest.csv")
     checked = missing = 0
@@ -47,8 +47,8 @@ def main():
                   missing_stimulus_roi_pairs=missing,
                   all_stimulus_batch_masks_verified=True,
                   local_to_global=ds.local_to_global,
-                  dt_ms_assumed=32, audio_offset_ms_assumed=0,
-                  timing_confirmed=False, training_performed=False)
+                  dt_ms_from_stored_time_axis=ds.dt, audio_offset_ms_assumed=0,
+                  frame_duration_confirmed=True, audio_onset_confirmed=False, training_performed=False)
     output = OUTPUT_ROOT / "merged_audio_dataset"
     output.mkdir(parents=True, exist_ok=True)
     (output / "two_sites_validation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

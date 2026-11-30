@@ -55,9 +55,14 @@ sounds are always reserved. The old model-comparison launcher is retired.
   model and baseline on identical observed targets. Overall MSE is the mean of
   the per-ROI MSE values over ROIs with observations; unobserved ROIs have null
   scores and explicit counts. Per-site metrics retain the original ROI mapping.
-- Native CausalMelSpectrogram, 32 bands, power/threshold-clipped log, 32 ms window and hop.
-  Linear uses 16 context frames and Identity output. Timing and sound onset
-  remain the documented working assumptions.
+- Native CausalMelSpectrogram, 32 bands, power/threshold-clipped log, 1.25 ms window and hop.
+  Calcium frames last 31.25 ms, read from the stored `FrametoSecond` axis.
+  Linear uses 16 calcium bins of context by default (400 spectrogram frames of
+  1.25 ms; the reported run uses 4 bins, see below), a stride-25 readout aligned to calcium-bin right edges, and Identity
+  output. The sound onset at 0 ms remains a documented working assumption.
+- Runs before 28 November 2026 assumed 32 ms per frame with a 1-ms frontend
+  (32 columns per frame). Their results and checkpoints are kept for reference
+  but are not comparable with runs on the corrected time grid.
 - CPU, two threads, batch size two, AdamW, learning rate 0.0003 and weight decay
   0.0001. `--learning-rate` can be set explicitly. Earlier linear diagnostics
   used 0.001 and should be treated as a different protocol.
@@ -84,54 +89,28 @@ Single-site names start with `site_`; merged runs start with `sites_`.
 - `summary.json` is written only after the run completes. Incomplete folders
   remain available for diagnosis and are excluded from the notebook display.
 
-Notebook sections 4.8–4.10 prepare a joint run, optionally launch it and display
-matching complete results. `LINEAR_ALL_SITES = True` selects all sites.
-For a manual selection, set it to False and set `LINEAR_MANUAL_SITES`.
-`RUN_LINEAR_TRAINING = False` keeps execution in preparation mode.
-
 The small number of validation sounds limits biological conclusions. Training
 here validates the integration and provides examples for the internship report.
 
-## Investigating normalization in the linear model
+## Current results
 
-The native readout uses BatchNorm. Its running statistics can differ substantially
-from the current activations, particularly early in training with small batches.
-This can make early validation predictions nearly constant. Recalibrating a saved
-checkpoint alone does not guarantee better predictions.
+The run shown in the notebook and the report uses sites 5, 14, 19, 25 and 28
+(809 ROIs, one site per animal):
 
-The `--linear-normalization fixed-training` option measures the initial
-readout activations on observed training sound/time bins, then holds those
-moments fixed throughout training and evaluation. The affine parameters remain
-learnable. Calibration excludes missing targets and never uses validation or test
-responses. Its values and training indices are saved in `linear_normalization.json`.
-The model remains affine in its mel features.
+```powershell
+.venv/Scripts/python.exe scripts/train_audio_models.py --sites 5 14 19 25 28 --epochs 200 --patience 20 --seed 42 --split-seed 42 --linear-init baseline --linear-normalization fixed-training --learning-rate 0.0003 --context-bins 4 --weight-decay 1000 --weight-decay-scope strf
+```
 
-The default combination is `--linear-normalization fixed-training --linear-init baseline`.
-For the previous behavior, explicitly use
-`--linear-normalization running --linear-init train-statistics`.
-Fixed normalization with the old random filter initialization was also checked
-and performed worse on this validation split; its result remains in the diagnostic outputs.
-When restoring a checkpoint, pass its recorded mode to
-`build_model("linear", dataset, normalization=config.get("linear_normalization", "running"))`.
-Older configurations without that key use `running`.
+- 4 context bins (125 ms), weight decay 1000 only on the STRF filters, so the
+  per-ROI training mean in the readout is not shrunk. With 32 mel bands and
+  25 spectrogram columns per frame, each neuron has 32 x 100 + 1 = 3,201 parameters.
+- Validation: MSE 0.0061058 versus 0.0063356 for the constant baseline
+  (3.63 % improvement), median ROI correlation 0.167, best epoch 73 of 93.
+- Test (evaluated once with the validation-selected checkpoint): 2.50 %
+  improvement, median ROI correlation 0.126.
+- Four splits (split seeds 42-45, otherwise identical): test improvement
+  2.4 +/- 0.7 % (1.8-3.3 %), validation 2.9 +/- 0.6 %. No test set contains a
+  navigation call.
 
-Epoch logs now also include `train_eval_mse`, measured on the training sounds in
-inference mode after each epoch. This makes differences between training-batch
-loss and inference-mode error visible. The training evaluation loader is not
-shuffled and is separate from the optimization loader.
-
-The original five-site run's validation MSE was 0.00634070, slightly worse than
-its 0.00633559 constant baseline. With fixed normalization and baseline
-initialization, training seed 42 reached 0.00624210 (1.48% below the baseline).
-The median ROI correlation rose from 0.0268 to 0.1071. These are development
-results on the same validation sounds, not an independent generalization test.
-The test split was not evaluated.
-
-The same fixed split was also checked with training seeds 43 and 44. Their MSE
-improvements were 1.59% and 1.55%, with median ROI correlations of 0.1113 and
-0.1083. Together with seed 42, the three runs show a small repeatable improvement
-on this validation split. They do not establish accuracy on new sounds or animals.
-The diagnostic comparison, including the unsuccessful fixed-normalization-only
-run, is saved locally in `outputs/linear_normalization_diagnostics/comparison.json`.
-
-Frontend configuration update: new runs use `compression="log"` (floor `1e-4`). Existing runs produced with `log1p` retain their original configuration and results; retrain to evaluate the new frontend.
+These are small improvements on few sounds. Settings were chosen on the
+validation sounds of split-seed 42, so its validation score is optimistic.

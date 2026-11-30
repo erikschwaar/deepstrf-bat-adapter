@@ -48,7 +48,7 @@ def main():
         MAT_PATH, site_indices=indices,
         audio_root=PROJECT_ROOT / "Autorendaten/OneDrive_1_10-5-2026",
         mapping_path=PROJECT_ROOT / "data/metadata/regular_audio_manifest.csv",
-        dt_ms=32.0, audio_offset_ms=0.0)
+        audio_offset_ms=0.0)
     snapshot("dataset_loaded")
     checked = missing = 0
     with BatData(MAT_PATH) as source:
@@ -85,8 +85,8 @@ def main():
         peak_process_rss_bytes=max(s["peak_rss_bytes"] for s in snapshots),
         memory_scope="Separate validation process, batch size 1, no training; RSS peak from OS",
         elapsed_seconds=time.perf_counter() - started,
-        dt_ms_assumed=32.0, audio_offset_ms_assumed=0.0,
-        timing_confirmed=False, training_performed=False)
+        dt_ms_from_stored_time_axis=ds.dt, audio_offset_ms_assumed=0.0,
+        frame_duration_confirmed=True, audio_onset_confirmed=False, training_performed=False)
     output = OUTPUT_ROOT / "merged_audio_dataset"
     output.mkdir(parents=True, exist_ok=True)
     (output / "all_sites_validation.json").write_text(

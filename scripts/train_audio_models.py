@@ -24,6 +24,7 @@ from bat_internship.training import (
     split_stimuli, build_model, comparison_scores, CheckpointPath,
     training_response_statistics, calibrate_linear_normalization,
     initialize_linear_from_baseline,
+    InitialUpdateMonitor,
 )
 
 
@@ -62,12 +63,24 @@ def main():
                         default="baseline")
     parser.add_argument("--linear-normalization", choices=["running", "fixed-training"], default="fixed-training")
     parser.add_argument("--learning-rate", type=float, default=0.0003)
+    parser.add_argument("--context-bins", type=int, default=16,
+                        help="Context in 31.25-ms calcium bins (16 = 500 ms)")
+    parser.add_argument("--weight-decay", type=float, default=0.0001)
+    parser.add_argument("--weight-decay-scope", choices=["all", "strf"], default="all",
+                        help="'strf' decays only the spectrotemporal filters, not the "
+                             "per-ROI affine readout that holds the baseline offset")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--uncentered-spectrogram", action="store_true",
+                        help="Reproduce the previous uncentered log-mel frontend")
     args = parser.parse_args()
     if args.epochs < 1 or args.patience < 1:
         parser.error("epochs and patience must be positive")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error("learning-rate must be finite and positive")
+    if args.context_bins < 1:
+        parser.error("context-bins must be positive")
+    if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
+        parser.error("weight-decay must be finite and nonnegative")
     if args.linear_init == "baseline" and args.linear_normalization != "fixed-training":
         parser.error("baseline initialization requires --linear-normalization fixed-training")
     torch.set_num_threads(2)
@@ -82,13 +95,15 @@ def main():
     response_bytes = sum(math.prod(m["shape_time_repeat_stimulus_roi"]) * 8 for m in metadata)
     # Reserve additional headroom for parameters, gradients and Adam state.
     roi_count = sum(m["shape_time_repeat_stimulus_roi"][-1] for m in metadata)
-    model_mib = math.ceil(roi_count * 32 * 16 * 4 * 6 / 1024**2)
+    frames_per_bin = round(metadata[0]["time_step_stored"] / 1.25)  # default 1.25-ms spectrogram hop
+    model_mib = math.ceil(roi_count * (32 * args.context_bins * frames_per_bin) * 4 * 6 / 1024**2)
     require_available_memory(response_bytes, reserve_mib=1024 + model_mib)
     started = time.perf_counter()
     ds = BatAudioDataset(MAT_PATH, site_indices=sites,
                         audio_root=PROJECT_ROOT / "Autorendaten/OneDrive_1_10-5-2026",
                         mapping_path=PROJECT_ROOT / "data/metadata/regular_audio_manifest.csv",
-                        dt_ms=32.0, audio_offset_ms=0.0, return_waveform=True, n_mels=32)
+                        audio_offset_ms=0.0, return_waveform=True, n_mels=32,
+                        center_spectrogram=not args.uncentered_spectrogram)
     splits = split_stimuli(ds.common_ids, args.split_seed,
                           categories=[m['category'] for m in ds.stim_meta]
                           if args.split_strategy == 'category-coverage' else None)
@@ -104,15 +119,21 @@ def main():
                   test_evaluation='exploratory' if evaluate_test else 'disabled',
                   epochs=3 if args.smoke else args.epochs, patience=args.patience,
                   batch_size=2, device="cpu", num_workers=0, torch_threads=2,
-                  optimizer="AdamW", learning_rate=args.learning_rate, weight_decay=0.0001,
+                  optimizer="AdamW", learning_rate=args.learning_rate, weight_decay=args.weight_decay,
+                  weight_decay_scope=args.weight_decay_scope,
                   monitor="val_loss", target="repeat mean of original fluorescence",
                   normalization="none", baseline_subtraction=False,
                   linear_initialization=args.linear_init, linear_normalization=args.linear_normalization,
-                  dt_ms=32, audio_offset_ms=0, n_mels=ds.F,
+                  dt_ms=ds.dt, audio_offset_ms=0, n_mels=ds.F,
                   frontend=repr(ds.make_wav2spec()),
+                  spectrogram_hop_ms=ds.spectrogram_hop_ms,
+                  spectrogram_window_ms=ds.spectrogram_window_ms,
+                  spectrogram_centering="silence" if ds.center_spectrogram else "none",
+                  spectrogram_frames_per_response=ds.spectrogram_frames_per_response,
                   deepstrf_commit="5dba99f60a5cb51548f9f9769941cca377771d01",
                   torch_version=torch.__version__, roi_count=ds.N_neurons,
-                  models={"linear":dict(temporal_window_size=16)},
+                  models={"linear":dict(temporal_window_size=args.context_bins,
+                                        spectrogram_context_frames=args.context_bins * ds.spectrogram_frames_per_response)},
                   roi_metadata=ds.nrn_meta,
                   roi_ranges=[dict(site_index=site, start=r.start, stop=r.stop)
                               for site, r in zip(sites, ds.roi_ranges)],
@@ -131,7 +152,8 @@ def main():
                    shuffle=key=="train", num_workers=0, collate_fn=neural_collate,
                    generator=torch.Generator().manual_seed(args.seed))
                    for key,ids in splits.items() if key!="test" or evaluate_test}
-        model = build_model(name, ds, normalization=args.linear_normalization)
+        model = build_model(name, ds, normalization=args.linear_normalization,
+                            temporal_window_size=args.context_bins,)
         train_evaluation_loader = DataLoader(
             Subset(ds, splits["train"]), batch_size=2, shuffle=False,
             num_workers=0, collate_fn=neural_collate,
@@ -186,11 +208,36 @@ def main():
                 f.write(json.dumps(row)+"\n")
             print(name, row, flush=True)
 
+        if args.weight_decay_scope == "strf":
+            strf = list(model.readout.strf.parameters())
+            strf_ids = {id(p) for p in strf}
+            groups = [dict(params=strf, weight_decay=config["weight_decay"]),
+                      dict(params=[p for p in model.parameters() if id(p) not in strf_ids],
+                           weight_decay=0.0)]
+        else:
+            groups = model.parameters()
         optimizer = torch.optim.AdamW(
-            model.parameters(),
+            groups,
             lr=config["learning_rate"],
             weight_decay=config["weight_decay"],
         )
+        def initial_update_metrics():
+            measurements = {}
+            for label, loader in [("train", train_evaluation_loader),
+                                  ("validation", loaders["validation"])]:
+                prediction, target = predict(model, loader)
+                baseline = np.broadcast_to(location[None, :, None], target.shape)
+                scores = comparison_scores(prediction, target, baseline)
+                measurements[label + "_mse"] = scores["model"]["mean_mse"]
+                measurements[label + "_baseline_mse"] = scores["constant_baseline"]["mean_mse"]
+                observed = np.isfinite(target)
+                measurements[label + "_max_abs_baseline_deviation"] = float(
+                    np.max(np.abs(prediction[observed] - baseline[observed])))
+            return measurements
+
+        monitor = InitialUpdateMonitor(
+            model, optimizer, initial_update_metrics, model_out / "initial_updates.json",
+            loaders=(train_evaluation_loader, loaders["validation"]))
         fitter = Fitter(model, loaders["train"], loaders["validation"],
                         optimizer=optimizer,
                         max_epochs=config["epochs"], patience=args.patience,
@@ -200,7 +247,10 @@ def main():
         # Fitter coerces constructor paths to Path; specialize only its atomic
         # state replacement, without modifying the installed deepSTRF package.
         fitter.state_path = CheckpointPath(fitter.state_path)
-        history = fitter.fit()
+        try:
+            history = fitter.fit()
+        finally:
+            monitor.close()
         write_json(model_out/"history.json", history)
         constant = location
         result = dict(parameters=sum(p.numel() for p in model.parameters()),
@@ -252,7 +302,7 @@ def main():
             ax.plot(ds.time_ms,baseline[sound,roi],label="Training mean", ls=":")
             ax.set_title(f"Sound {splits[subset][sound]}")
             ax.axvline(0,color="gray",ls="--"); ax.set_ylabel(f"ROI {roi}")
-        axes[0].legend(); axes[-1].set_xlabel("Time from sound onset (ms; 32 ms/frame)")
+        axes[0].legend(); axes[-1].set_xlabel(f"Time from sound onset (ms; {ds.dt:g} ms/frame)")
         fig.suptitle(f"{name}: {subset} (fixed ROIs, first observed sound per ROI)")
         fig.savefig(model_out/"predictions.png"); plt.close(fig)
         summaries[name]={k:result[k] for k in ["parameters","epochs_completed","best_validation_loss","test_evaluated"]}

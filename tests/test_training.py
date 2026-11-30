@@ -171,6 +171,26 @@ class TrainingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_model('convnet2d', type('Dataset', (), dict(F=32, N_neurons=2))())
 
+    def test_context_lengths_preserve_output_grid_and_gradients(self):
+        class Dataset:
+            F = 2
+            N_neurons = 3
+            def make_wav2spec(self):
+                return torch.nn.Identity()
+        counts = []
+        for context in [8, 16, 32]:
+            model = build_model('linear', Dataset(), temporal_window_size=context)
+            prediction = model(torch.randn(2, 1, 2, 51))
+            self.assertEqual(tuple(prediction.shape), (2, 3, 1, 51))
+            prediction.square().mean().backward()
+            self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None))
+            counts.append(sum(p.numel() for p in model.parameters()))
+        self.assertLess(counts[0], counts[1])
+        self.assertLess(counts[1], counts[2])
+        for invalid in [0, -1, True, 1.5]:
+            with self.assertRaises(ValueError):
+                build_model('linear', Dataset(), temporal_window_size=invalid)
+
     def test_native_models_waveform_gradient_and_checkpoint(self):
         class Dataset:
             F=32
